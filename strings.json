@@ -1,0 +1,15 @@
+{
+    "setup_flow": {
+        "user": {
+            "title": "Connect to Klassik Radio Plus",
+            "description": "Enter your Klassik Radio Plus login credentials."
+        },
+        "abort": {
+            "auth_failed": "Authentication failed. Please check your credentials."
+        }
+    },
+    "errors": {
+        "invalid_credentials": "Invalid username or password.",
+        "cannot_connect": "Cannot connect to Klassik Radio Plus. Please try again later."
+    }
+}

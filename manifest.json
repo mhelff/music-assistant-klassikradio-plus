@@ -1,0 +1,14 @@
+{
+    "type": "music",
+    "domain": "klassikradioplus",
+    "name": "Klassik Radio Plus",
+    "description": "Stream over 180 curated radio stations from Klassik Radio Plus, covering classical music, jazz, lounge, film music and more.",
+    "codeowners": ["@mhelff"],
+    "stage": "beta",
+    "provides": ["radio"],
+    "requirements": ["aiohttp>=3.9.0"],
+    "documentation": "https://github.com/mhelff/music-assistant-klassikradio-plus",
+    "support_url": "https://github.com/mhelff/music-assistant-klassikradio-plus/issues",
+    "multi_instance": false,
+    "icon": "mdi:radio"
+}
