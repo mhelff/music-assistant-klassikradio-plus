@@ -2,17 +2,16 @@
 
 Streams over 180 curated radio channels from klassikradioplus.de.
 
-API reverse-engineered from the web app:
-  - Base URL: https://klassikradioplus.de
-  - API key: embedded in window.__APP_CONFIG__
+API:
   - Auth: JWT via POST /{lang}/api/login_check
-  - Catalogue: GET /{lang}/api/private/catalogue?platform=web  (Accept: vnd.krs.api+json;v=3)
-  - Category:  GET /{lang}/api/private/category/{slug}         (Accept: vnd.krs.api+json;v=2)
-  - Station:   GET /{lang}/api/private/station/{slug}/{bitrate}
-  - Song URL:  GET /{lang}/api/private/song-url/{station_id}/{bitrate}  → signed S3 URL
-  - Song queue: GET /{lang}/api/private/songs/{station_id}
-  - Skip:      POST /{lang}/api/private/skip/{song_id}
-  - Token ref: POST /de/api/token/refresh
+  - Catalogue: GET /{lang}/api/private/catalogue?platform=web
+  - Category:  GET /{lang}/api/private/category/{slug}
+  - Station:   GET /{lang}/api/private/station/{id}/{bitrate}  (numeric id OR slug)
+  - Song URL:  GET /{lang}/api/private/song-url/{station_id}/{bitrate}
+  - Favourites: GET/POST/DELETE /{lang}/api/private/favourites/{station_id}
+
+item_id = str(station["id"])  (numeric). Live radio stations (type="radio-station")
+cannot be favorited via the KRP API; only curated stations (type="station") support it.
 """
 from __future__ import annotations
 
@@ -26,7 +25,14 @@ from typing import TYPE_CHECKING
 import aiohttp
 
 from music_assistant_models.config_entries import ConfigEntry
-from music_assistant_models.enums import ConfigEntryType, ContentType, ImageType, MediaType, ProviderFeature, StreamType
+from music_assistant_models.enums import (
+    ConfigEntryType,
+    ContentType,
+    ImageType,
+    MediaType,
+    ProviderFeature,
+    StreamType,
+)
 from music_assistant_models.errors import LoginFailed, MediaNotFoundError
 from music_assistant_models.media_items import (
     AudioFormat,
@@ -59,11 +65,12 @@ API_KEY = "c54b7c48-f54b-4b0e-a64b-19244175e5b3"
 ACCEPT_V2 = "application/vnd.krs.api+json;version=2.0"
 ACCEPT_V3 = "application/vnd.krs.api+json;version=3.0"
 
-# Refresh token 5 minutes before estimated expiry (JWTs are ~1 hour)
-_TOKEN_EXPIRY_BUFFER = 300
+_TOKEN_EXPIRY_BUFFER = 300  # Refresh 5 min before expiry
 
 SUPPORTED_FEATURES = {
     ProviderFeature.BROWSE,
+    ProviderFeature.LIBRARY_RADIOS,
+    ProviderFeature.LIBRARY_RADIOS_EDIT,
 }
 
 
@@ -85,15 +92,10 @@ class KlassikRadioPlusProvider(MusicProvider):
     _lang: str = "de"
     _bitrate: int = 128
 
-    # ------------------------------------------------------------------
-    # Lifecycle
-    # ------------------------------------------------------------------
-
     async def handle_async_init(self) -> None:
         """Connect and authenticate on startup."""
         self._lang = str(self.config.get_value(CONF_LANGUAGE) or "de")
         self._bitrate = int(self.config.get_value(CONF_BITRATE) or 128)
-
         self._http = aiohttp.ClientSession(
             headers={
                 "X-API-KEY": API_KEY,
@@ -140,6 +142,59 @@ class KlassikRadioPlusProvider(MusicProvider):
         return self._http
 
     # ------------------------------------------------------------------
+    # Library (favourites synced with KRP account)
+    # ------------------------------------------------------------------
+
+    async def get_library_radios(self) -> AsyncGenerator[Radio, None]:
+        """Yield all stations the user has favourited on KlassikRadio Plus.
+
+        The KRP API has no bulk-list endpoint, so we iterate all categories
+        and collect stations where favourite=True.
+        """
+        await self._ensure_token()
+        catalogue = await self._api_get("api/private/catalogue?platform=web", accept=ACCEPT_V3)
+        if not isinstance(catalogue, list):
+            return
+
+        seen_ids: set[str] = set()
+        for section in catalogue:
+            if section.get("itemType") != "category":
+                continue
+            slug = section.get("slug")
+            if not slug:
+                continue
+            category = await self._api_get(f"api/private/category/{slug}", accept=ACCEPT_V2)
+            if not isinstance(category, dict):
+                continue
+            for station in category.get("stations", []):
+                station_id = str(station.get("id", ""))
+                if not station_id or station_id in seen_ids:
+                    continue
+                seen_ids.add(station_id)
+                if station.get("favorite"):
+                    radio = self._station_to_radio(station)
+                    if radio:
+                        yield radio
+
+    async def library_add(self, item: MediaItemType) -> bool:
+        """Add a station to the user's KRP favourites."""
+        result = await self._api_post(f"api/private/favourites/{item.item_id}")
+        if isinstance(result, dict) and result.get("code") == 200:
+            return True
+        _LOGGER.warning("library_add failed for %s: %s", item.item_id, result)
+        # Return True anyway so MA stores it locally even if KRP doesn't support it
+        # (e.g. live radio-station type)
+        return True
+
+    async def library_remove(self, prov_item_id: str, media_type: MediaType) -> bool:
+        """Remove a station from the user's KRP favourites."""
+        result = await self._api_delete(f"api/private/favourites/{prov_item_id}")
+        if isinstance(result, dict) and result.get("code") == 200:
+            return True
+        _LOGGER.warning("library_remove failed for %s: %s", prov_item_id, result)
+        return True
+
+    # ------------------------------------------------------------------
     # Browse
     # ------------------------------------------------------------------
 
@@ -147,23 +202,28 @@ class KlassikRadioPlusProvider(MusicProvider):
         """Browse categories and stations."""
         await self._ensure_token()
 
-        # Normalize path: strip domain prefix in all formats MA uses:
-        # "klassikradioplus", "klassikradioplus/", "klassikradioplus://", "klassikradioplus://jazz"
+        # Normalize path: strip domain/instance prefix in all formats MA uses
         clean = path
-        if clean.startswith(f"{self.domain}://"):
-            clean = clean[len(f"{self.domain}://"):]
-        elif clean.startswith(f"{self.domain}/"):
-            clean = clean[len(f"{self.domain}/"):]
-        elif clean == self.domain:
-            clean = ""
+        for prefix in (
+            f"{self.instance_id}://",
+            f"{self.domain}://",
+            f"{self.instance_id}/",
+            f"{self.domain}/",
+        ):
+            if clean.startswith(prefix):
+                clean = clean[len(prefix):]
+                break
+        else:
+            if clean in (self.domain, self.instance_id):
+                clean = ""
         clean = clean.strip("/")
 
-        _LOGGER.debug("browse called: path=%r  clean=%r", path, clean)
+        _LOGGER.debug("browse: path=%r  clean=%r", path, clean)
 
-        # Root: list all top-level categories from the catalogue
         if not clean:
+            # Root: list all top-level categories
             catalogue = await self._api_get(
-                f"api/private/catalogue?platform=web", accept=ACCEPT_V3
+                "api/private/catalogue?platform=web", accept=ACCEPT_V3
             )
             if not isinstance(catalogue, list):
                 return []
@@ -199,14 +259,13 @@ class KlassikRadioPlusProvider(MusicProvider):
         return stations
 
     # ------------------------------------------------------------------
-    # Radio lookup (required for playback even without LIBRARY_RADIOS)
+    # Radio lookup
     # ------------------------------------------------------------------
 
     async def get_radio(self, prov_radio_id: str) -> Radio:
-        """Return a single radio station by provider ID (slug)."""
+        """Return a single radio station by numeric station ID."""
         await self._ensure_token()
-        slug = prov_radio_id
-        data = await self._api_get(f"api/private/station/{slug}/{self._bitrate}")
+        data = await self._api_get(f"api/private/station/{prov_radio_id}/{self._bitrate}")
         if not isinstance(data, dict) or not data.get("id"):
             raise MediaNotFoundError(f"Station not found: {prov_radio_id}")
         radio = self._station_to_radio(data)
@@ -221,24 +280,18 @@ class KlassikRadioPlusProvider(MusicProvider):
     async def get_stream_details(
         self, item_id: str, media_type: MediaType = MediaType.RADIO
     ) -> StreamDetails:
-        """Return stream details for a station.
-
-        Public (non-premium) stations have a direct stream_url (AAC HLS).
-        Premium stations are served song-by-song via signed S3 URLs (CUSTOM stream).
-        """
+        """Return stream details for a station (numeric station ID)."""
         await self._ensure_token()
-        slug = item_id
-
-        data = await self._api_get(f"api/private/station/{slug}/{self._bitrate}")
+        data = await self._api_get(f"api/private/station/{item_id}/{self._bitrate}")
         if not isinstance(data, dict):
-            raise MediaNotFoundError(f"Station not found: {slug}")
+            raise MediaNotFoundError(f"Station not found: {item_id}")
 
         stream_url: str | None = data.get("stream_url")
         is_premium: bool = data.get("premium", False)
-        station_id: int | None = data.get("id")
+        station_type: str = data.get("type", "station")
 
-        if stream_url and not is_premium:
-            # Free station — direct AAC stream URL
+        if stream_url and (not is_premium or station_type == "radio-station"):
+            # Free/live station with a direct AAC stream URL
             return StreamDetails(
                 provider=self.instance_id,
                 item_id=item_id,
@@ -252,21 +305,18 @@ class KlassikRadioPlusProvider(MusicProvider):
                 allow_seek=False,
             )
 
-        if station_id is not None:
-            # Premium station — custom song-chaining stream
-            return StreamDetails(
-                provider=self.instance_id,
-                item_id=item_id,
-                audio_format=AudioFormat(
-                    content_type=ContentType.MP4,
-                    bit_rate=self._bitrate,
-                ),
-                media_type=MediaType.RADIO,
-                stream_type=StreamType.CUSTOM,
-                allow_seek=False,
-            )
-
-        raise MediaNotFoundError(f"No playable stream for station: {slug}")
+        # Premium curated station — custom song-chaining stream
+        return StreamDetails(
+            provider=self.instance_id,
+            item_id=item_id,
+            audio_format=AudioFormat(
+                content_type=ContentType.MP4,
+                bit_rate=self._bitrate,
+            ),
+            media_type=MediaType.RADIO,
+            stream_type=StreamType.CUSTOM,
+            allow_seek=False,
+        )
 
     async def get_audio_stream(
         self,
@@ -274,16 +324,8 @@ class KlassikRadioPlusProvider(MusicProvider):
         seek_position: int = 0,
     ) -> AsyncGenerator[bytes, None]:
         """Stream premium stations by chaining per-song signed URLs."""
-        slug = streamdetails.item_id
+        station_id = streamdetails.item_id
         await self._ensure_token()
-
-        # Resolve numeric station ID from slug
-        station_data = await self._api_get(f"api/private/station/{slug}/{self._bitrate}")
-        if not isinstance(station_data, dict):
-            raise MediaNotFoundError(f"Station not found: {slug}")
-        station_id = station_data.get("id")
-        if not station_id:
-            raise MediaNotFoundError(f"No station ID for: {slug}")
 
         while True:
             await self._ensure_token()
@@ -291,33 +333,29 @@ class KlassikRadioPlusProvider(MusicProvider):
                 f"api/private/song-url/{station_id}/{self._bitrate}"
             )
             if not isinstance(url_data, dict):
-                _LOGGER.error("Unexpected song-url response for station %s", slug)
+                _LOGGER.error("Unexpected song-url response for station %s", station_id)
                 return
 
             song_url = url_data.get("url")
             if not song_url:
-                _LOGGER.error("No song URL for station %s (id=%s)", slug, station_id)
+                _LOGGER.error("No song URL for station %s", station_id)
                 return
 
-            _LOGGER.debug("Streaming song for %s: %.80s…", slug, song_url)
+            _LOGGER.debug("Streaming station %s: %.80s…", station_id, song_url)
 
             try:
                 async with self._session.get(
-                    song_url,
-                    timeout=aiohttp.ClientTimeout(total=600),
+                    song_url, timeout=aiohttp.ClientTimeout(total=600)
                 ) as resp:
                     if resp.status != 200:
-                        _LOGGER.warning(
-                            "Song URL returned HTTP %s for station %s", resp.status, slug
-                        )
+                        _LOGGER.warning("Song URL HTTP %s for station %s", resp.status, station_id)
                         return
                     async for chunk in resp.content.iter_chunked(65536):
                         yield chunk
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                _LOGGER.error("Stream error for station %s: %s", slug, exc)
+                _LOGGER.error("Stream error for station %s: %s", station_id, exc)
                 return
 
-            # Song finished — brief pause before the next one
             await asyncio.sleep(0.5)
 
     # ------------------------------------------------------------------
@@ -325,30 +363,29 @@ class KlassikRadioPlusProvider(MusicProvider):
     # ------------------------------------------------------------------
 
     def _station_to_radio(self, station: dict) -> Radio | None:
-        """Convert a raw station dict to a Radio media item."""
+        """Convert a raw station dict to a Radio media item.
+
+        item_id is the numeric station ID (as string).
+        """
         station_id = station.get("id")
         title = station.get("title")
         if not station_id or not title:
             return None
 
-        # Derive slug from sharing_link: ".../sender/<slug>?…"
-        sharing_link = station.get("sharing_link", "")
-        slug = ""
-        if "/sender/" in sharing_link:
-            slug = sharing_link.split("/sender/")[-1].split("?")[0]
-        if not slug:
-            slug = str(station_id)
+        item_id = str(station_id)
+        in_library = bool(station.get("favorite", False))
 
         radio = Radio(
-            item_id=slug,
+            item_id=item_id,
             provider=self.instance_id,
             name=title,
             provider_mappings={
                 ProviderMapping(
-                    item_id=slug,
+                    item_id=item_id,
                     provider_domain=self.domain,
                     provider_instance=self.instance_id,
                     available=True,
+                    in_library=in_library,
                 )
             },
         )
@@ -374,12 +411,12 @@ class KlassikRadioPlusProvider(MusicProvider):
         """Authenticate and store the JWT."""
         username = self.get_setup_value(CONF_USERNAME)
         password = self.get_setup_value(CONF_PASSWORD)
-
         url = f"{BASE_URL}/{self._lang}/api/login_check"
-        payload = {"username": username, "password": password}
         try:
             async with self._session.post(
-                url, json=payload, timeout=aiohttp.ClientTimeout(total=15)
+                url,
+                json={"username": username, "password": password},
+                timeout=aiohttp.ClientTimeout(total=15),
             ) as resp:
                 if resp.status != 200:
                     raise LoginFailed(f"Login failed: HTTP {resp.status}")
@@ -398,24 +435,21 @@ class KlassikRadioPlusProvider(MusicProvider):
 
     async def _refresh_token(self) -> None:
         """Try a token refresh; fall back to full re-login on failure."""
-        url = f"{BASE_URL}/de/api/token/refresh"
         try:
             async with self._session.post(
-                url, timeout=aiohttp.ClientTimeout(total=15)
+                f"{BASE_URL}/de/api/token/refresh",
+                timeout=aiohttp.ClientTimeout(total=15),
             ) as resp:
                 if resp.status != 200:
-                    _LOGGER.warning("Token refresh returned %s, re-logging in", resp.status)
                     await self._login()
                     return
                 data = await resp.json(content_type=None)
         except aiohttp.ClientError:
-            _LOGGER.warning("Token refresh request failed, re-logging in")
             await self._login()
             return
 
         token = data.get("token")
         if not token:
-            _LOGGER.warning("Token refresh response had no token, re-logging in")
             await self._login()
             return
 
@@ -430,21 +464,18 @@ class KlassikRadioPlusProvider(MusicProvider):
             await self._refresh_token()
 
     async def _api_get(self, path: str, accept: str | None = None) -> dict | list:
-        """Perform an authenticated GET request; refresh token on 401."""
+        """Perform an authenticated GET request; retry once on 401."""
         url = f"{BASE_URL}/{self._lang}/{path}"
-        extra_headers: dict[str, str] = {}
+        extra: dict[str, str] = {}
         if accept:
-            extra_headers["Accept"] = accept
+            extra["Accept"] = accept
 
         for attempt in range(2):
             try:
                 async with self._session.get(
-                    url,
-                    headers=extra_headers,
-                    timeout=aiohttp.ClientTimeout(total=15),
+                    url, headers=extra, timeout=aiohttp.ClientTimeout(total=15)
                 ) as resp:
                     if resp.status == 401 and attempt == 0:
-                        _LOGGER.debug("401 on %s, refreshing token", path)
                         await self._login()
                         continue
                     if resp.status >= 400:
@@ -457,9 +488,35 @@ class KlassikRadioPlusProvider(MusicProvider):
                     try:
                         return json.loads(raw)
                     except json.JSONDecodeError as exc:
-                        _LOGGER.warning("API GET %s returned non-JSON: %s", path, exc)
+                        _LOGGER.warning("API GET %s non-JSON: %s", path, exc)
                         return {}
             except aiohttp.ClientError as exc:
                 _LOGGER.error("API GET %s failed: %s", path, exc)
                 return {}
         return {}
+
+    async def _api_post(self, path: str, data: dict | None = None) -> dict:
+        """Perform an authenticated POST request."""
+        url = f"{BASE_URL}/{self._lang}/{path}"
+        try:
+            async with self._session.post(
+                url, json=data, timeout=aiohttp.ClientTimeout(total=15)
+            ) as resp:
+                raw = await resp.read()
+                return json.loads(raw) if raw else {"code": resp.status}
+        except (aiohttp.ClientError, json.JSONDecodeError) as exc:
+            _LOGGER.error("API POST %s failed: %s", path, exc)
+            return {}
+
+    async def _api_delete(self, path: str) -> dict:
+        """Perform an authenticated DELETE request."""
+        url = f"{BASE_URL}/{self._lang}/{path}"
+        try:
+            async with self._session.delete(
+                url, timeout=aiohttp.ClientTimeout(total=15)
+            ) as resp:
+                raw = await resp.read()
+                return json.loads(raw) if raw else {"code": resp.status}
+        except (aiohttp.ClientError, json.JSONDecodeError) as exc:
+            _LOGGER.error("API DELETE %s failed: %s", path, exc)
+            return {}
