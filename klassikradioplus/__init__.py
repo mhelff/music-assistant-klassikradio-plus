@@ -147,8 +147,14 @@ class KlassikRadioPlusProvider(MusicProvider):
         """Browse categories and stations."""
         await self._ensure_token()
 
+        # Normalize path: strip protocol prefix and trailing slashes
+        # MA may pass "klassikradioplus", "klassikradioplus/", "klassikradioplus://jazz" etc.
+        clean = path.strip("/").removeprefix(f"{self.domain}://").removeprefix(self.domain).strip("/")
+
+        _LOGGER.debug("browse called: path=%r  clean=%r", path, clean)
+
         # Root: list all top-level categories from the catalogue
-        if not path or path == self.domain:
+        if not clean:
             catalogue = await self._api_get(
                 f"api/private/catalogue?platform=web", accept=ACCEPT_V3
             )
@@ -173,7 +179,7 @@ class KlassikRadioPlusProvider(MusicProvider):
             return result
 
         # Subfolder: list stations in this category
-        slug = path.split("/")[-1]
+        slug = clean.split("/")[-1]
         category = await self._api_get(f"api/private/category/{slug}", accept=ACCEPT_V2)
         if not isinstance(category, dict):
             return []
