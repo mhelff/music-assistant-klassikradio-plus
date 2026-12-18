@@ -179,7 +179,7 @@ class KlassikRadioPlusProvider(MusicProvider):
                     BrowseFolder(
                         item_id=slug,
                         provider=self.instance_id,
-                        path=f"{self.domain}/{slug}",
+                        path=f"{self.instance_id}://{slug}",
                         name=title,
                     )
                 )
