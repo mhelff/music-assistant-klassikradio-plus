@@ -69,7 +69,6 @@ _TOKEN_EXPIRY_BUFFER = 300  # Refresh 5 min before expiry
 
 SUPPORTED_FEATURES = {
     ProviderFeature.BROWSE,
-    ProviderFeature.LIBRARY_RADIOS,
     ProviderFeature.LIBRARY_RADIOS_EDIT,
 }
 
