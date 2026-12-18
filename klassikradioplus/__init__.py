@@ -147,9 +147,16 @@ class KlassikRadioPlusProvider(MusicProvider):
         """Browse categories and stations."""
         await self._ensure_token()
 
-        # Normalize path: strip protocol prefix and trailing slashes
-        # MA may pass "klassikradioplus", "klassikradioplus/", "klassikradioplus://jazz" etc.
-        clean = path.strip("/").removeprefix(f"{self.domain}://").removeprefix(self.domain).strip("/")
+        # Normalize path: strip domain prefix in all formats MA uses:
+        # "klassikradioplus", "klassikradioplus/", "klassikradioplus://", "klassikradioplus://jazz"
+        clean = path
+        if clean.startswith(f"{self.domain}://"):
+            clean = clean[len(f"{self.domain}://"):]
+        elif clean.startswith(f"{self.domain}/"):
+            clean = clean[len(f"{self.domain}/"):]
+        elif clean == self.domain:
+            clean = ""
+        clean = clean.strip("/")
 
         _LOGGER.debug("browse called: path=%r  clean=%r", path, clean)
 
