@@ -17,6 +17,7 @@ API reverse-engineered from the web app:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from collections.abc import AsyncGenerator, Sequence
@@ -433,7 +434,18 @@ class KlassikRadioPlusProvider(MusicProvider):
                         _LOGGER.debug("401 on %s, refreshing token", path)
                         await self._login()
                         continue
-                    return await resp.json(content_type=None)
+                    if resp.status >= 400:
+                        _LOGGER.warning("API GET %s returned HTTP %s", path, resp.status)
+                        return {}
+                    raw = await resp.read()
+                    if not raw:
+                        _LOGGER.warning("API GET %s returned empty body", path)
+                        return {}
+                    try:
+                        return json.loads(raw)
+                    except json.JSONDecodeError as exc:
+                        _LOGGER.warning("API GET %s returned non-JSON: %s", path, exc)
+                        return {}
             except aiohttp.ClientError as exc:
                 _LOGGER.error("API GET %s failed: %s", path, exc)
                 return {}
